@@ -1,6 +1,6 @@
 import pytest
 
-pytest_plugins = "pytest_homeassistant_custom_component"
+pytest_plugins = "pytest_homeassistant"
 
 
 @pytest.fixture(autouse=True)

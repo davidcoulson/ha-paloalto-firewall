@@ -28,7 +28,7 @@ jobs:
       - run: mypy custom_components/paloalto_firewall
 
   tests:
-    name: Tests (HA 2026.10)
+    name: Tests (HA 2026.12)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

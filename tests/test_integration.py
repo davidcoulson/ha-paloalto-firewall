@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import (
+from pytest_homeassistant.common import (
     MockConfigEntry,
     async_capture_events,
     async_fire_time_changed,
@@ -193,6 +193,8 @@ async def test_auth_failure_starts_reauth(hass: HomeAssistant, fake) -> None:
     )
     assert result["reason"] == "reauth_successful"
     assert entry.data[CONF_PASSWORD] == "new"
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.state is config_entries.ConfigEntryState.LOADED
 
 
 async def test_one_unit_auth_failure_starts_reauth(hass: HomeAssistant, fake) -> None:
