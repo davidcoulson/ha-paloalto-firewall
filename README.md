@@ -410,4 +410,4 @@ pip install -r requirements_test.txt
 pytest
 ```
 
-CI runs the tests against Home Assistant 2026.10 (Python 3.14), plus hassfest and HACS validation, on every push and weekly. The tests run against a simulated HA pair (`tests/fakefw.py`) covering the config flow, outage of either unit, clean failover, split-brain detection, re-auth and options.
+CI runs the tests against Home Assistant 2026.12 (Python 3.14), plus hassfest and HACS validation, on every push and weekly. The tests run against a simulated HA pair (`tests/fakefw.py`) covering the config flow, outage of either unit, clean failover, split-brain detection, re-auth and options.
