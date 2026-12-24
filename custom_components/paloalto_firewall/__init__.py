@@ -31,7 +31,28 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
-from homeassistant.loader import BASE_PRELOAD_PLATFORMS
+from homeassistant.loader import (
+    BASE_PRELOAD_PLATFORMS,
+    DATA_CUSTOM_COMPONENTS,
+    DATA_INTEGRATIONS,
+    async_get_custom_components,
+)
+
+try:
+    from homeassistant.helpers.translation import async_invalidate_translations
+except ImportError:  # Home Assistant before 2026.11
+    from homeassistant.helpers.translation import _async_get_translations_cache
+
+    def async_invalidate_translations(hass: HomeAssistant, integrations: set[str]) -> None:
+        """Forget the names read from translations, so the next use reads the files again."""
+        data = _async_get_translations_cache(hass).cache_data
+        for loaded in data.loaded.values():
+            loaded.difference_update(integrations)
+        for categories in data.cache.values():
+            for components in categories.values():
+                for domain in integrations:
+                    components.pop(domain, None)
+
 
 from .api import PanOSClient
 from .const import (
@@ -402,12 +423,24 @@ def _register_reload_code(hass: HomeAssistant) -> None:
     """Dev: paloalto_firewall.reload_code loads the Python files from disk without a restart."""
 
     async def _reload_code(call: ServiceCall) -> None:
+        # Before anything is unloaded, so a rejected folder leaves the old code running.
+        hass.data.pop(DATA_CUSTOM_COMPONENTS, None)  # so the next line scans the folder again
+        integration = (await async_get_custom_components(hass)).get(DOMAIN)
+        if integration is None:
+            raise HomeAssistantError(
+                f"{DOMAIN} was not reloaded: Home Assistant does not accept the files on disk; "
+                "see the log. The running code is unchanged"
+            )
         # Disabled and ignored entries are never set up, so they are not ours to reload.
         entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
         for entry in entries:
             if not await hass.config_entries.async_unload(entry.entry_id):
                 raise HomeAssistantError(f"{DOMAIN} did not unload; restart Home Assistant instead")
         _forget_code(hass, __name__, DOMAIN)
+        # Home Assistant's record lists the files from startup and keeps the entity names it has
+        # read: without this, a new platform cannot load. Replaced in one step, never popped.
+        hass.data[DATA_INTEGRATIONS][DOMAIN] = integration
+        async_invalidate_translations(hass, {DOMAIN})
         try:
             await hass.async_add_import_executor_job(_import_code, __name__)
             component = sys.modules[__name__]

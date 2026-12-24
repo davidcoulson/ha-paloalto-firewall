@@ -2378,6 +2378,40 @@ async def test_reload_code_reports_new_code_that_does_not_set_up(
     assert hass.services.has_service(DOMAIN, "reload_code")
 
 
+async def test_reload_code_refreshes_the_integration_record(
+    hass: HomeAssistant, fake, keep_modules
+) -> None:
+    """reload_code swaps in a rescanned Integration and forgets cached translations."""
+    from homeassistant.loader import DATA_INTEGRATIONS
+
+    entry = await _setup(hass, fake)
+    old = hass.data[DATA_INTEGRATIONS][DOMAIN]
+    with _fake_over_http(), patch(
+        sys.modules[PACKAGE].__name__ + ".async_invalidate_translations"
+    ) as invalidate:
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.data[DATA_INTEGRATIONS][DOMAIN] is not old
+    invalidate.assert_called_once_with(hass, {DOMAIN})
+    assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_reload_code_keeps_old_code_when_integration_is_not_found(
+    hass: HomeAssistant, fake, keep_modules
+) -> None:
+    """If Home Assistant does not accept the files on disk, nothing is unloaded."""
+    entry = await _setup(hass, fake)
+    old = sys.modules[PACKAGE]
+    with (
+        patch("custom_components.paloalto_firewall.async_get_custom_components", return_value={}),
+        pytest.raises(HomeAssistantError, match="running code is unchanged"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    assert sys.modules[PACKAGE] is old
+    assert entry.state is ConfigEntryState.LOADED
+
+
 def test_marketplace_restart_cleanup_matches_only_the_running_version(hass: HomeAssistant, monkeypatch):
     """Only Marketplace's restart repairs for this version of this integration are dropped."""
     from homeassistant.helpers import issue_registry as ir
