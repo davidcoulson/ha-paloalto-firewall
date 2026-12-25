@@ -5,14 +5,12 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import aiohttp
 import pytest
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_NAME, CONF_PASSWORD, CONF_USERNAME, CONF_VERIFY_SSL
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import (
     MockConfigEntry,
@@ -2338,121 +2336,16 @@ def _fake_over_http():
     return patch("aiohttp.ClientSession.post", post)
 
 
-async def test_reload_code_replaces_the_modules(hass: HomeAssistant, fake, keep_modules) -> None:
-    """reload_code re-imports the package, runs async_setup again, sets the entry up."""
+async def test_reload_code_is_registered_and_leaves_the_entry_loaded(
+    hass: HomeAssistant, fake, keep_modules
+) -> None:
+    """The shared hot_reload helper registers the action; calling it sets the entry up again."""
     entry = await _setup(hass, fake)
-    old = sys.modules[PACKAGE]
-    old_unit = entry.runtime_data.units[0]
-    hass.services.async_remove(DOMAIN, "lookup")  # async_setup must bring it back
+    assert hass.services.has_service(DOMAIN, "reload_code")
 
     with _fake_over_http():
         await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
         await hass.async_block_till_done(wait_background_tasks=True)
 
-    assert sys.modules[PACKAGE] is not old
     assert entry.state is ConfigEntryState.LOADED
-    unit = entry.runtime_data.units[0]
-    assert unit.coordinator.data is not None
-    assert type(unit.coordinator) is sys.modules[PACKAGE + ".coordinator"].PanOSDeviceCoordinator
-    assert type(unit.coordinator) is not type(old_unit.coordinator)
-    assert type(unit.client) is not type(old_unit.client)
     assert hass.services.has_service(DOMAIN, "reload_code")
-    handler = hass.services.async_services_internal()[DOMAIN]["lookup"]
-    assert handler.job.target.__globals__ is vars(sys.modules[PACKAGE + ".services"])
-
-
-async def test_reload_code_reports_new_code_that_does_not_set_up(
-    hass: HomeAssistant, fake, keep_modules
-) -> None:
-    """A failed setup after the re-import is an error, and the action stays to retry with."""
-    entry = await _setup(hass, fake)
-
-    with (
-        pytest.raises(HomeAssistantError, match="did not set up again"),
-        patch(
-            "aiohttp.ClientSession.post", side_effect=aiohttp.ClientConnectionError("no firewall in tests")
-        ),
-    ):
-        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
-    await hass.async_block_till_done()
-
-    assert entry.state is ConfigEntryState.SETUP_RETRY
-    assert hass.services.has_service(DOMAIN, "reload_code")
-
-
-async def test_reload_code_refreshes_the_integration_record(
-    hass: HomeAssistant, fake, keep_modules
-) -> None:
-    """reload_code swaps in a rescanned Integration and forgets cached translations."""
-    from homeassistant.loader import DATA_INTEGRATIONS
-
-    entry = await _setup(hass, fake)
-    old = hass.data[DATA_INTEGRATIONS][DOMAIN]
-    with _fake_over_http(), patch(
-        sys.modules[PACKAGE].__name__ + ".async_invalidate_translations"
-    ) as invalidate:
-        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
-        await hass.async_block_till_done(wait_background_tasks=True)
-
-    assert hass.data[DATA_INTEGRATIONS][DOMAIN] is not old
-    invalidate.assert_called_once_with(hass, {DOMAIN})
-    assert entry.state is ConfigEntryState.LOADED
-
-
-async def test_reload_code_keeps_old_code_when_integration_is_not_found(
-    hass: HomeAssistant, fake, keep_modules
-) -> None:
-    """If Home Assistant does not accept the files on disk, nothing is unloaded."""
-    entry = await _setup(hass, fake)
-    old = sys.modules[PACKAGE]
-    with (
-        patch("custom_components.paloalto_firewall.async_get_custom_components", return_value={}),
-        pytest.raises(HomeAssistantError, match="running code is unchanged"),
-    ):
-        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
-    assert sys.modules[PACKAGE] is old
-    assert entry.state is ConfigEntryState.LOADED
-
-
-def test_marketplace_restart_cleanup_matches_only_the_running_version(hass: HomeAssistant, monkeypatch):
-    """Only Marketplace's restart repairs for this version of this integration are dropped."""
-    from homeassistant.helpers import issue_registry as ir
-
-    import custom_components.paloalto_firewall as integration
-
-    monkeypatch.setattr(integration, "_CODE_VERSION", "1.2.3")
-    kept = {
-        ("marketplace", "restart_required_1_tags/1.2.4"),
-        ("marketplace", "restart_required_2_tags/1.2.3"),
-        ("marketplace", "critical_x"),
-        ("paloalto_firewall", "restart_required_x"),
-    }
-    for domain, issue_id, issue_domain in (
-        ("marketplace", "restart_required_1_tags/1.2.3", "paloalto_firewall"),
-        ("marketplace", "restart_required_1_tags/v1.2.3", "paloalto_firewall"),
-        ("marketplace", "restart_required_1_tags/1.2.4", "paloalto_firewall"),
-        ("marketplace", "restart_required_2_tags/1.2.3", "ssh"),
-        ("marketplace", "critical_x", "paloalto_firewall"),
-        ("paloalto_firewall", "restart_required_x", "paloalto_firewall"),
-    ):
-        ir.async_create_issue(
-            hass,
-            domain,
-            issue_id,
-            is_fixable=False,
-            severity=ir.IssueSeverity.WARNING,
-            translation_key="x",
-            issue_domain=issue_domain,
-        )
-    integration._clear_marketplace_restart(hass)
-    assert set(ir.async_get(hass).issues) == kept
-
-
-def test_code_version_is_the_manifest_version() -> None:
-    import json
-    from pathlib import Path
-
-    import custom_components.paloalto_firewall as integration
-
-    manifest = Path(integration.__file__).parent / "manifest.json"
-    assert json.loads(manifest.read_text())["version"] == integration._CODE_VERSION

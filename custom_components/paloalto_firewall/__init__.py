@@ -4,13 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import importlib
-import importlib.util
-import json
-import sys
 from collections.abc import Callable
 from datetime import timedelta
-from pathlib import Path
 from typing import Any
 
 from homeassistant.const import (
@@ -20,40 +15,17 @@ from homeassistant.const import (
     CONF_VERIFY_SSL,
     EVENT_HOMEASSISTANT_STOP,
 )
-from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
-from homeassistant.loader import (
-    BASE_PRELOAD_PLATFORMS,
-    DATA_CUSTOM_COMPONENTS,
-    DATA_INTEGRATIONS,
-    async_get_custom_components,
-)
 
-try:
-    from homeassistant.helpers.translation import async_invalidate_translations
-except ImportError:  # Home Assistant before 2026.11
-    from homeassistant.helpers.translation import _async_get_translations_cache
-
-    def async_invalidate_translations(hass: HomeAssistant, integrations: set[str]) -> None:
-        """Forget the names read from translations, so the next use reads the files again."""
-        data = _async_get_translations_cache(hass).cache_data
-        for loaded in data.loaded.values():
-            loaded.difference_update(integrations)
-        for categories in data.cache.values():
-            for components in categories.values():
-                for domain in integrations:
-                    components.pop(domain, None)
-
-
+from . import hot_reload
 from .api import PanOSClient
 from .const import (
     CONF_INTERFACES,
@@ -97,11 +69,11 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_setup_services(hass)
-    _register_reload_code(hass)
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: PanOSConfigEntry) -> bool:
+    hot_reload.async_register(hass)
     units: list[PanOSUnit] = []
     try:
         return await _async_setup_entry(hass, entry, units)
@@ -265,7 +237,7 @@ async def _async_setup_entry(hass: HomeAssistant, entry: PanOSConfigEntry, units
 
     entry.async_on_unload(async_at_started(hass, _start_slow_reads))
 
-    _clear_marketplace_restart(hass)
+    await hot_reload.async_setup_entry_done(hass)
     return True
 
 
@@ -278,6 +250,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: PanOSConfigEntry) -> bo
         # Write now rather than on a timer that could outlive the entry
         # (and recreate the file after it's removed).
         await store.async_save(dict(entry.runtime_data.keys))
+    if unloaded:
+        hot_reload.unload_entry_done(hass, entry)
     return unloaded
 
 
@@ -365,94 +339,3 @@ def _remove_stale_network_entities(hass: HomeAssistant, entry: PanOSConfigEntry)
         elif uid.startswith(cert_prefix) and ok.get("certs_device") and uid not in cert_keep:
             # Certificate deleted or renamed in the firewall config.
             registry.async_remove(ent.entity_id)
-
-
-def _import_code(package: str) -> None:
-    """Import the new code in the import executor, not the event loop.
-
-    After an unload HA still lists "<domain>.<platform>" as loaded, so it
-    would import the new modules in the event loop (and warn about it);
-    once they are in sys.modules its own import is a cache hit.
-    """
-    module = importlib.import_module(package)
-    # The new module's list, plus what HA preloads with a package (diagnostics, ...).
-    for name in (*module.PLATFORMS, *BASE_PRELOAD_PLATFORMS):
-        if importlib.util.find_spec(f"{package}.{name}") is not None:
-            importlib.import_module(f"{package}.{name}")
-
-
-def _forget_code(hass: HomeAssistant, package: str, domain: str) -> None:
-    """Drop a package's modules so the next setup imports them from disk again.
-
-    Home Assistant keeps its own copy of each imported integration module
-    (hass.data["components"], keyed "<domain>" and "<domain>.<platform>") next
-    to Python's sys.modules; both have to go.
-    """
-    for cache, root in (
-        (sys.modules, package),
-        (hass.data.get("components", {}), domain),
-        (hass.data.get("missing_platforms", {}), domain),
-    ):
-        for name in [n for n in cache if n == root or n.startswith(root + ".")]:
-            del cache[name]
-    importlib.invalidate_caches()  # a file added since the last import may not be found
-
-
-_CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
-
-
-def _clear_marketplace_restart(hass: HomeAssistant) -> None:
-    """Drop Marketplace's "restart to finish the update" repairs for Palo Alto Firewall.
-
-    Marketplace cannot see reload_code, so they would stay until a restart. Called from
-    entry setup, it uses the new code's version even when the old handler did the reload;
-    a repair for any other version still waits.
-    """
-    for (domain, issue_id), issue in list(ir.async_get(hass).issues.items()):
-        if (
-            domain == "marketplace"
-            and issue_id.startswith("restart_required_")
-            and issue.issue_domain == DOMAIN
-            and issue_id.rsplit("/", 1)[-1].removeprefix("v") == _CODE_VERSION
-        ):
-            ir.async_delete_issue(hass, domain, issue_id)
-
-
-@callback
-def _register_reload_code(hass: HomeAssistant) -> None:
-    """Dev: paloalto_firewall.reload_code loads the Python files from disk without a restart."""
-
-    async def _reload_code(call: ServiceCall) -> None:
-        # Before anything is unloaded, so a rejected folder leaves the old code running.
-        hass.data.pop(DATA_CUSTOM_COMPONENTS, None)  # so the next line scans the folder again
-        integration = (await async_get_custom_components(hass)).get(DOMAIN)
-        if integration is None:
-            raise HomeAssistantError(
-                f"{DOMAIN} was not reloaded: Home Assistant does not accept the files on disk; "
-                "see the log. The running code is unchanged"
-            )
-        # Disabled and ignored entries are never set up, so they are not ours to reload.
-        entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
-        for entry in entries:
-            if not await hass.config_entries.async_unload(entry.entry_id):
-                raise HomeAssistantError(f"{DOMAIN} did not unload; restart Home Assistant instead")
-        _forget_code(hass, __name__, DOMAIN)
-        # Home Assistant's record lists the files from startup and keeps the entity names it has
-        # read: without this, a new platform cannot load. Replaced in one step, never popped.
-        hass.data[DATA_INTEGRATIONS][DOMAIN] = integration
-        async_invalidate_translations(hass, {DOMAIN})
-        try:
-            await hass.async_add_import_executor_job(_import_code, __name__)
-            component = sys.modules[__name__]
-            # Registers the services again, so they run the new code
-            await component.async_setup(hass, {})
-        except Exception as err:
-            # This handler stays registered, so the action works again once the code is fixed.
-            raise HomeAssistantError(
-                f"{DOMAIN} is unloaded: the new code did not load ({err}). Fix it and call {DOMAIN}.reload_code again"
-            ) from err
-        failed = [e.title for e in entries if not await hass.config_entries.async_setup(e.entry_id)]
-        if failed:
-            raise HomeAssistantError(f"{DOMAIN} did not set up again for {failed}; see the log")
-
-    async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code)
